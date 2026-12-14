@@ -32,6 +32,26 @@ from ecat.gradient.schema import WorkItem
 log = logging.getLogger(__name__)
 
 
+def _is_openharmony_project(harmony_dir: Path) -> bool:
+    """True when build-profile.json5 targets OpenHarmony (integer API level)."""
+    try:
+        text = (harmony_dir / "build-profile.json5").read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return False
+    return bool(re.search(r'"runtimeOS"\s*:\s*"OpenHarmony"', text)) or bool(
+        re.search(r'"compileSdkVersion"\s*:\s*\d+', text)
+    )
+
+
+def _find_oniro_app() -> str | None:
+    """oniro-app wires a CLI-managed OpenHarmony SDK the way hvigor accepts it."""
+    exe = shutil.which("oniro-app")
+    if exe:
+        return exe
+    cand = Path(os.environ.get("APPDATA", "")) / "npm" / "oniro-app.cmd"
+    return str(cand) if cand.exists() else None
+
+
 class CompilePlugin(EntropyPlugin):
     """Invoke hvigorw assembleHap and count compile errors."""
 
@@ -74,11 +94,20 @@ class CompilePlugin(EntropyPlugin):
 
         env = _build_env(hvigorw)
 
+        cmd = [str(hvigorw), "assembleHap", "--no-daemon"]
+        oniro_app = _find_oniro_app() if _is_openharmony_project(harmony_dir) else None
+        if oniro_app:
+            # A CLI-managed OpenHarmony SDK (setup-ohos-sdk/windows/<api>) makes the
+            # bare hvigorw exit with 00308018 "The SDK management mode has changed";
+            # oniro-app sets OHOS_BASE_SDK_HOME and the wrapper hvigor expects.
+            cmd = [oniro_app, "build", str(harmony_dir), "--mode", "debug"]
+            env.pop("DEVECO_SDK_HOME", None)
+
         try:
             # Same project as the device session's build — never run both at once.
             with HVIGOR_BUILD_LOCK:
                 result = subprocess.run(
-                    [str(hvigorw), "assembleHap", "--no-daemon"],
+                    cmd,
                     capture_output=True,
                     text=True,
                     timeout=600,
@@ -183,8 +212,12 @@ def _build_env(hvigorw: Path) -> dict[str, str]:
             if java_bin.is_dir():
                 env["PATH"] = str(java_bin) + os.pathsep + env.get("PATH", "")
 
+        # Respect an explicitly exported SDK home (e.g. an OpenHarmony SDK at
+        # C:/Users/<u>/setup-ohos-sdk/windows installed by oniro-app); otherwise
+        # hvigor is forced onto DevEco's HarmonyOS SDK and any integer-API
+        # project fails with "Unable to find the following components".
         sdk_dir = deveco_root / "sdk"
-        if sdk_dir.is_dir():
+        if sdk_dir.is_dir() and not env.get("DEVECO_SDK_HOME"):
             env["DEVECO_SDK_HOME"] = str(sdk_dir)
 
         node_dir = deveco.node_bin_dir(deveco_root)
@@ -210,8 +243,7 @@ def _infer_deveco_root(hvigorw: Path) -> Path | None:
 
 _ERROR_PATTERN = re.compile(
     r"(?:"
-    r"ERROR:|"
-    r"\berror\s*(?:TS|:)|"
+    r"ERROR:|\bError\s+Message\s*:|\bAt\s+File\s*:|\bsub_entropy\b|\berror\s*(?:TS|:)|"
     r"COMPILE\s+ERROR|"
     r"BUILD\s+FAILED|"
     r"hvigor\s+ERROR"

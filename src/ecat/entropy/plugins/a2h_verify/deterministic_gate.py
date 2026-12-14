@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 AUDIT_TIMEOUT_S = 600
@@ -45,10 +46,21 @@ def run_page(audit: Path, shots_dir: Path, page: str, bundle: str,
            "--android-xml", str(a_dump), "--android-png", str(a_png),
            "--hmos-json", str(h_dump), "--hmos-png", str(h_png),
            "--bundle", bundle]
-    if out_json:
-        cmd += ["--json", str(out_json)]
+    # visual_audit resolves its role map relative to the working directory, and
+    # the loop's cwd is the migrated project, not this repo — pass it explicitly.
+    role_map = audit.parent / "role_map.yaml"
+    if role_map.is_file():
+        cmd += ["--map", str(role_map)]
+    # The audit only reports through --json; without a target file run_page had
+    # nothing to parse and reported "unavailable", i.e. every screen looked fine.
+    tmp: tempfile.TemporaryDirectory | None = None
+    if out_json is None:
+        tmp = tempfile.TemporaryDirectory(prefix="ecat_audit_")
+        out_json = Path(tmp.name) / "audit.json"
+    cmd += ["--json", str(out_json)]
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=AUDIT_TIMEOUT_S)
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=AUDIT_TIMEOUT_S,
+                           cwd=str(audit.parent.parent))
     except subprocess.TimeoutExpired:
         return {"page": page, "status": "unavailable", "reason": "audit timed out"}
     except Exception as exc:                      # noqa: BLE001 - never block the loop
@@ -56,11 +68,13 @@ def run_page(audit: Path, shots_dir: Path, page: str, bundle: str,
                 "reason": f"{type(exc).__name__}: {exc}"}
 
     payload = None
-    if out_json and out_json.is_file():
-        try:
-            payload = json.loads(out_json.read_text(encoding="utf-8"))
-        except Exception:
-            payload = None
+    try:
+        payload = json.loads(out_json.read_text(encoding="utf-8"))
+    except Exception:
+        payload = None
+    finally:
+        if tmp is not None:
+            tmp.cleanup()
     if payload is None:
         return {"page": page, "status": "unavailable",
                 "reason": (r.stderr or r.stdout or "no output")[-400:]}

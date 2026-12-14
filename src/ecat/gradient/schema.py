@@ -18,6 +18,11 @@ class WorkItem:
     # e.g. [{"tap": "设置"}, {"expect_visible": ["主题", "深色"]}]. Emitted by the
     # discriminator; executed by the UI-flow gate on the *next* round.
     verify: list[dict[str, Any]] | None = None
+    # Who wrote this item: the discriminator, or a human on the board
+    # (<project>/.ecat/human_items.json). The loop prepends "human" items, so the
+    # board can badge them and a reviewer can tell an automated finding from an
+    # instruction that must not be silently dropped.
+    origin: Literal["discriminator", "human"] = "discriminator"
 
 
 @dataclass
@@ -48,6 +53,7 @@ class TextGradient:
                     "severity": item.severity,
                     "lines": item.lines,
                     "verify": item.verify,
+                    "origin": item.origin,
                 }
                 for item in self.work_list
             ],
@@ -74,6 +80,8 @@ class TextGradient:
                 suggested_skills=[str(s) for s in item.get("suggested_skills", [])],
                 severity=cast(Literal["high", "medium", "low"], str(item.get("severity", "medium"))),
                 lines=item.get("lines") if isinstance(item.get("lines"), list) else None,
+                origin=cast(Literal["discriminator", "human"],
+                            str(item.get("origin") or "discriminator")),
             )
             for item in items
             if isinstance(item, dict)

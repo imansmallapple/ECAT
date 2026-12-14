@@ -4,12 +4,16 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import subprocess
+import sys
 import threading
 import time
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
+from typing import Literal, cast
 
 from ecat.entropy.base import EntropyReport, git_exclude_pathspecs, skip_dir_names
 from ecat.entropy.engine import EntropyEngine
@@ -26,6 +30,41 @@ from ecat.report.timeseries import EntropyTimeseries
 from ecat.runner.base import AgentRunner
 
 log = logging.getLogger(__name__)
+
+
+def _utf8_env() -> dict[str, str]:
+    """Environment for child tools whose stdout we read.
+
+    Windows decides the pipe encoding from the locale unless told otherwise; a
+    single glyph the ANSI code page cannot spell ("¯\\_(ツ)_/¯") then raises
+    UnicodeDecodeError inside subprocess.run and the whole gate looks like it
+    never ran. Force UTF-8 on the child and decode with errors="replace".
+    """
+    return dict(os.environ, PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
+
+
+def _find_repo_path(value: str) -> Path | None:
+    """Resolve a repo-relative tool/rubric path from the CWD, then upward.
+
+    `ecat refine --config <project>/ecat.config.yaml` is run both from the repo root
+    and from the project directory, and the shipped defaults are repo-relative
+    ("tools/visual_gate.py"). Without this, the gate silently produced nothing.
+    """
+    p = Path(value)
+    if p.is_absolute():
+        return p if p.exists() else None
+    bases: list[Path] = [Path.cwd()]
+    for start in (Path.cwd(), Path(__file__).resolve().parent):
+        bases.extend(list(start.parents))
+    seen: set[Path] = set()
+    for base in bases:
+        if base in seen:
+            continue
+        seen.add(base)
+        cand = base / value
+        if cand.exists():
+            return cand
+    return None
 
 
 class LoopDriver:
@@ -163,14 +202,16 @@ class LoopDriver:
             cmd += ["--device", self.ui_flows_device]
         log.info("[cyan]UI flows[/] running …")
         try:
-            proc = subprocess.run(cmd, capture_output=True, text=True,
+            # bytes, not text=True: the runner echoes flow names and device text,
+            # and a locale-decoded pipe used to raise before the result was read.
+            proc = subprocess.run(cmd, capture_output=True, env=_utf8_env(),
                                   timeout=self.ui_flows_timeout, cwd=str(self.harmony_dir))
         except Exception as exc:  # noqa: BLE001 — a gate must never break the loop
             log.warning("UI flows skipped: runner failed to start (%s)", exc)
             return None
         if not out_path.exists():
             log.warning("UI flows skipped: no result (rc=%s) %s", proc.returncode,
-                        (proc.stderr or "")[-200:])
+                        (proc.stderr or b"")[-200:].decode("utf-8", "replace"))
             return None
         try:
             data = json.loads(out_path.read_text(encoding="utf-8"))
@@ -186,37 +227,76 @@ class LoopDriver:
                         summary.get("errored"))
         return data
 
+    def _capture_ui_shot(self, iter_dir: Path, kind: str) -> None:
+        """Save the device screen before/after the Generator so the board can show it.
+
+        Never raises: a missing device or a stalled hdc must not break a round.
+        Disable with ECAT_UI_SHOTS=0.
+        """
+        if os.environ.get("ECAT_UI_SHOTS", "1") == "0":
+            return
+        device = self.ui_flows_device or os.environ.get("ECAT_UI_DEVICE", "")
+        if not device:
+            return
+        try:
+            from ecat.uiflow.shots import capture  # noqa: PLC0415
+
+            out = iter_dir / "ui" / f"{kind}.jpg"
+            capture(out, device, timeout=20.0)
+            log.debug("ui shot (%s) -> %s", kind, out)
+        except Exception as exc:  # noqa: BLE001 - screenshots are best effort
+            log.debug("ui shot (%s) skipped: %s", kind, exc)
+
     def _run_visual_gate(self, iter_dir: Path) -> dict | None:
         """Score the screenshots ui_align captured; never breaks the round."""
         if not self.visual_gate.get("enabled"):
             return None
         screens = iter_dir / str(self.visual_gate.get("screens_dir") or "ui_align/screenshots")
         if not screens.exists():
-            log.debug("visual gate: no screenshots in %s", screens)
+            # Say it out loud: the gate is on by default, so "no dir" means this round
+            # had no device screenshots (ui_align was skipped) and the gate did nothing.
+            log.warning("visual gate skipped (no screenshots)[/] — nothing to score this "
+                        "round: %s", screens)
             return None
         out_dir = iter_dir / "visual_gate"
         out_dir.mkdir(parents=True, exist_ok=True)
         out_json = out_dir / "result.json"
+        # Defaults are repo-relative ("tools/visual_gate.py") while `ecat refine` may be
+        # launched from the project directory. Resolve the path, and say so when it is
+        # missing — a silent no-op is how the gate stayed invisible for whole runs.
+        tool_path = _find_repo_path(str(self.visual_gate.get("tool") or "tools/visual_gate.py"))
+        if tool_path is None:
+            log.warning("visual gate skipped: tool not found (%s)",
+                        self.visual_gate.get("tool") or "tools/visual_gate.py")
+            return None
         cmd = [
-            str(self.visual_gate.get("python") or "python"),
-            str(self.visual_gate.get("tool") or "tools/visual_gate.py"),
+            str(self.visual_gate.get("python") or sys.executable),
+            str(tool_path),
             "--dir", str(screens),
             "--out", str(out_dir),
             "--json", str(out_json),
         ]
         rubric = self.visual_gate.get("rubric")
-        if rubric and Path(rubric).exists():
-            cmd += ["--rubric", str(rubric)]
+        if rubric:
+            rubric_path = _find_repo_path(str(rubric))
+            if rubric_path is not None:
+                cmd += ["--rubric", str(rubric_path)]
+            else:
+                log.warning("visual gate: rubric not found (%s) - using tool defaults", rubric)
         log.info("[cyan]Visual gate[/] scoring captured screens …")
+        # bytes, not text=True: the gate echoes element text (and may print a CJK
+        # screen name), and a locale-decoded pipe turns one bad glyph into a
+        # UnicodeDecodeError that kills the whole round's gate.
         try:
-            proc = subprocess.run(cmd, capture_output=True, text=True,
+            proc = subprocess.run(cmd, capture_output=True, env=_utf8_env(),
                                   timeout=float(self.visual_gate.get("timeout_s", 180)))
         except Exception as exc:  # noqa: BLE001
             log.warning("visual gate skipped: %s", exc)
             return None
         if not out_json.exists():
             log.warning("visual gate skipped: no result (rc=%s) %s",
-                        proc.returncode, (proc.stderr or "")[-200:])
+                        proc.returncode,
+                        (proc.stderr or b"")[-200:].decode("utf-8", "replace"))
             return None
         try:
             data = json.loads(out_json.read_text(encoding="utf-8"))
@@ -224,32 +304,58 @@ class LoopDriver:
             log.warning("visual gate skipped: unreadable result (%s)", exc)
             return None
         summary = data.get("summary") or {}
-        log.info("Visual gate: %s pass / %s suspect / %s fail of %s screen(s)",
-                 summary.get("pass", "?"), summary.get("suspect", "?"),
-                 summary.get("fail", "?"), summary.get("screens", "?"))
+        log.info("Visual gate v%s: %s pass / %s fail of %s screen(s)",
+                 data.get("gate_version", "?"),
+                 summary.get("pass", "?"), summary.get("fail", "?"),
+                 summary.get("screens", "?"))
+        # A missing D-gate degrades every work item to weighted numbers ("block_match
+        # 0.027") with no element names. Say so in the run log instead of letting the
+        # element-level judgement vanish silently.
+        for screen in data.get("screens") or []:
+            if screen.get("d_gate_error"):
+                log.warning("Visual gate: D-gate unavailable for %s — %s",
+                            screen.get("screen"), screen["d_gate_error"])
         return data
 
     def _visual_work_items(self, data: dict | None) -> list[WorkItem]:
-        """FAIL/SUSPECT screens become work items carrying the metric breakdown."""
+        """FAIL screens become work items carrying the metric breakdown."""
         if not data:
             return []
         items: list[WorkItem] = []
         for screen in data.get("screens") or []:
             verdict = screen.get("verdict")
-            if verdict not in ("fail", "suspect"):
+            if verdict != "fail":
                 continue
             metrics = screen.get("metrics") or {}
             detail = ", ".join(f"{k}={v:.3f}" for k, v in metrics.items())
             pf = screen.get("pre_filter") or {}
+            issues = [
+                f"VISUAL {verdict.upper()} on screen '{screen.get('screen')}': "
+                f"score={screen.get('score')} ({screen.get('reason')})"
+                + (f"; {detail}" if detail else "")
+                + f"; struct={pf.get('struct_ratio')} "
+                f"offset={pf.get('offset_px')}px; evidence: {pf.get('heatmap')}"
+            ]
+            # The D-gate's blocking rows name the element and the channel, which is
+            # what the Generator actually needs in order to act ("Btn6 radius").
+            for row in ((screen.get("d_gate") or {}).get("blocking") or [])[:6]:
+                deltas = {k: v for k, v in (row.get("deltas") or {}).items()
+                          if isinstance(v, (int, float))}
+                if row.get("median_delta") is not None and not deltas:
+                    deltas[str(row.get("channel") or "delta")] = row["median_delta"]
+                delta_txt = (" " + " ".join(f"{k}={v:+.3f}" for k, v in deltas.items())) if deltas else ""
+                issues.append(
+                    "D-GATE BLOCKING: {verdict}{chan} role={role} {what}: {why}{state}{deltas}".format(
+                        verdict=row.get("verdict", "?"),
+                        chan=(f"[{row['channel']}]" if row.get("channel") else ""),
+                        role=row.get("role") or "?",
+                        what=(str(row.get("text"))[:32] if row.get("text") else ""),
+                        why=row.get("gate_reason") or "",
+                        state=(f" [{row['state']}]" if row.get("state") else ""),
+                        deltas=delta_txt).strip())
             items.append(WorkItem(
                 file=Path(f"{screen.get('screen')}.ets"),
-                issues=[
-                    f"VISUAL {verdict.upper()} on screen '{screen.get('screen')}': "
-                    f"score={screen.get('score')} ({screen.get('reason')})"
-                    + (f"; {detail}" if detail else "")
-                    + f"; struct={pf.get('struct_ratio')} color={pf.get('color_ratio')} "
-                    f"offset={pf.get('offset_px')}px; evidence: {pf.get('heatmap')}"
-                ],
+                issues=issues,
                 suggested_skills=[],
                 severity="high" if verdict == "fail" else "medium",
             ))
@@ -387,6 +493,17 @@ class LoopDriver:
                     gradient = _empty_gradient()
             else:
                 prev_gradient = gradient
+
+            # User-authored work items from the board come FIRST: they must survive
+            # _format_work_list_for_generator's max_items cut, and they are
+            # requirements, not suggestions — the Discriminator never has to have
+            # noticed the file for them to reach the Generator.
+            user_items = _load_custom_items(iter_dir)
+            if user_items:
+                if gradient is prev_gradient:  # reused fallback: never mutate it
+                    gradient = replace(gradient, work_list=list(gradient.work_list))
+                gradient.work_list = user_items + list(gradient.work_list)
+                log.info("Work list: prepended %d user item(s) from the board", len(user_items))
 
             # Functional-gate failures are injected by code, not by the model: a
             # failed device assertion must survive into the next round's work list
@@ -553,7 +670,8 @@ class LoopDriver:
                 compile_errors=compile_errors or "(none)",
                 summary=gradient.summary,
                 insights_section=insights_section,
-                work_list_text=_format_work_list_for_generator(gradient.work_list, max_items),
+                work_list_text=_format_work_list_for_generator(gradient.work_list, max_items)
+                + _human_notes_section(iter_dir, gradient.work_list),
                 work_list_count=min(max_items, len(gradient.work_list)),
                 max_items_per_iter=max_items,
                 # Resolve to absolute paths so the Generator can find them
@@ -615,6 +733,7 @@ class LoopDriver:
                 heartbeat_thread = threading.Thread(target=heartbeat, daemon=True)
                 heartbeat_thread.start()
 
+                self._capture_ui_shot(iter_dir, "before")
                 try:
                     gen_args = dict(
                         prompt=gen_prompt,
@@ -631,6 +750,7 @@ class LoopDriver:
                 finally:
                     stop_heartbeat.set()
                     heartbeat_thread.join(timeout=1)
+                    self._capture_ui_shot(iter_dir, "after")
             except AgentQuotaExhausted as exc:
                 quota_exhausted = exc
                 break
@@ -642,6 +762,11 @@ class LoopDriver:
                 gen_result = None  # no stats available
 
             gen_s = gen_result.duration_s if gen_result is not None else 0.0
+            # Visual diff for the board: ui_align captures during grading (BEFORE this
+            # Generator run), so without a post-Generator capture the newest iteration's
+            # pair is always the pre-Generator state and the board looks frozen.
+            _capture_iteration_ui(self, n)
+
             gen_tok_in = gen_result.tokens_in if gen_result is not None else 0
             gen_tok_out = gen_result.tokens_out if gen_result is not None else 0
             gen_cache = gen_result.cache_read if gen_result is not None else 0
@@ -768,6 +893,32 @@ def _check_git(harmony_dir: Path) -> None:
             "Run `ecat init` or `git init` in the harmony directory.",
             harmony_dir,
         )
+
+
+def _capture_iteration_ui(driver, n: int) -> None:
+    """Save this iteration's post-Generator device screenshot for the board.
+
+    Called between the Generator run and the next iteration's grading. Never raises:
+    a missing device or a failed hdc call must not abort a round that otherwise worked.
+    Disable with ECAT_ITER_UI_SHOT=0.
+    """
+    if os.environ.get("ECAT_ITER_UI_SHOT", "1") == "0":
+        return
+    try:
+        from ecat.entropy.plugins.a2h_verify._device_session import capture_post_generator_ui
+
+        iter_dir = driver.runs_dir / str(n)
+        out = capture_post_generator_ui(
+            driver.harmony_dir,
+            iter_dir,
+            deveco_path=getattr(driver, "deveco_studio_path", None),
+        )
+        if out is not None:
+            log.info("Iteration %d: saved post-Generator device screenshot → %s", n, out)
+        else:
+            log.debug("Iteration %d: post-Generator screenshot skipped (no device / hdc)", n)
+    except Exception as exc:  # noqa: BLE001 — a screenshot must never fail a round
+        log.debug("Iteration %d: post-Generator screenshot failed: %s", n, exc)
 
 
 def _git_checkpoint(harmony_dir: Path, iteration: int, total_h: float) -> str:
@@ -1016,6 +1167,79 @@ def _load_memory_context(memory_dir: Path | None) -> str:
     and claude_code-runtime behaviour unchanged.
     """
     return render_injection(memory_dir)
+
+
+
+def _human_notes_section(iter_dir: Path, work_list) -> str:
+    """Notes the user wrote on the board for the findings in this round.
+
+    Stored by the dashboard at <project>/.ecat/human_notes.json, keyed by file.
+    They are injected into the Generator prompt as hard requirements, so an
+    annotation made after iteration N still steers iteration N+1.
+    """
+    # iter_dir = <project>/.ecat/runs_*/<n>  ->  notes live in <project>/.ecat/
+    path = iter_dir.parent.parent / "human_notes.json"
+    try:
+        notes = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return ""
+    if not isinstance(notes, list) or not notes:
+        return ""
+    wanted = set()
+    for w in work_list or []:
+        f = str(getattr(w, "file", "") or getattr(w, "target_file", "") or "")
+        name = f.replace("\\", "/").split("/")[-1].lower()
+        if name:
+            wanted.add(name)
+    rows = []
+    for n in notes:
+        raw_file = str(n.get("file") or "").replace("\\", "/").split("/")[-1]
+        f = raw_file.lower()
+        if f and wanted and f not in wanted:
+            continue
+        text = str(n.get("note") or "").strip()
+        if not text:
+            continue
+        rows.append(f"- **{raw_file or 'repo-wide'}** — {text}")
+    if not rows:
+        return ""
+    return ("\n\n## Human notes from the board (treat as requirements, they override "
+            "your own judgement)\n" + "\n".join(rows))
+
+
+def _load_custom_items(iter_dir: Path) -> list[WorkItem]:
+    """Work items the user added on the board (<project>/.ecat/human_items.json).
+
+    A note steers a finding the Discriminator already made; a custom item *is* the
+    finding. The loop prepends these to the round's work list so the Generator has
+    to act on them even when the Discriminator never mentions the file. Records are
+    skipped when ``active`` is false or the text is empty (the board deletes those).
+    """
+    path = iter_dir.parent.parent / "human_items.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    if not isinstance(data, list):
+        return []
+    out: list[WorkItem] = []
+    for rec in data:
+        if not isinstance(rec, dict) or rec.get("active") is False:
+            continue
+        text = str(rec.get("text") or "").strip()
+        if not text:
+            continue
+        sev = str(rec.get("severity") or "medium").lower()
+        if sev not in ("high", "medium", "low"):
+            sev = "medium"
+        out.append(WorkItem(
+            file=Path(str(rec.get("file") or ".")),
+            issues=[text],
+            suggested_skills=[],
+            severity=cast("Literal['high', 'medium', 'low']", sev),
+            origin="human",
+        ))
+    return out
 
 
 _DEFAULT_GEN_PROMPT: str | None = None  # loaded lazily from prompts/generator.txt

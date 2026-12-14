@@ -209,13 +209,17 @@ class VisualGateConfig(BaseModel):
     """T3 visual gate: score each captured screen pair against a rubric.
 
     Runs on the screenshots `ui_align` already produces, so it costs no extra
-    device time. Off by default. Failures become work items like flow failures.
+    device time. On by default: a project that says nothing still gets the gate, and
+    a round that captured no screenshots simply no-ops (logged, not fatal).
     """
 
-    enabled: bool = False
+    enabled: bool = True
     # screenshots live here, relative to the per-iteration run directory
     screens_dir: str = "ui_align/screenshots"
-    python: str = "python"
+    # Empty = the interpreter running ECAT. That one always has numpy/Pillow (the
+    # chart renderer needs them), while a bare "python" on PATH may not be the same
+    # environment — the gate would then die with ModuleNotFoundError.
+    python: str = ""
     tool: str = "tools/visual_gate.py"
     rubric: str = "docs/visual-rubric.json"
     timeout_s: float = 180.0
@@ -479,6 +483,17 @@ entropy:
     # 默认权重 0（opt-in）：device 维度需模拟器
     ui_align:          0.0
     runtime_liveness:  0.0     # N1: 冷启动存活 + 主页 smoke-tap
+# ─── Visual gate ──────────────────────────────────────────────────────────────
+# Scores every screen pair ui_align captured and turns FAIL screens into
+# work items for the next round. On by default; a round with no screenshots (device
+# offline, install failed) simply skips it and says so in run.log.
+# visual_gate:
+#   enabled: true
+#   screens_dir: ui_align/screenshots    # relative to <iter>/
+#   python: ""                           # empty = the interpreter running ECAT
+#   tool: tools/visual_gate.py
+#   rubric: docs/visual-rubric.json
+#   timeout_s: 180
 # ─── Retry ────────────────────────────────────────────────────────────────────
 retry:
   max_attempts: 3

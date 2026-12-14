@@ -236,6 +236,97 @@ def probe_installed(harmony_dir: Path, deveco_path: str | None = None) -> Device
     return _build_session(Path(harmony_dir), deveco_path, None, rebuild=False)
 
 
+_UI_CAPTURE_LOCK = threading.Lock()
+
+
+def capture_post_generator_ui(
+    harmony_dir: Path,
+    iter_dir: Path,
+    *,
+    deveco_path: str | None = None,
+    device_cfg: dict | None = None,
+) -> Path | None:
+    """Screenshot the device RIGHT AFTER the Generator ran, for the board's visual diff.
+
+    ``ui_align`` captures during grading — that is, *before* the Generator edits the tree —
+    so a board that shows only ui_align's pair always displays the pre-Generator state for
+    the newest iteration and reads as "the visual diff never updates". This rebuilds,
+    installs and launches the current tree, then stores:
+
+      * ``<iter>/ui/after.jpg``  — the device now (this iteration's Generator output)
+      * ``<iter>/ui/before.jpg`` — this iteration's pre-Generator HarmonyOS capture when
+        ui_align produced one, else the previous iteration's ``ui/after.jpg`` (same device,
+        so the pair stays a real progression)
+
+    Best-effort by design: no device, no PIL, or any hdc failure returns None and the loop
+    continues — a screenshot must never fail a round.
+    """
+    cfg = dict(device_cfg or {})
+    hdc = cfg.get("hdc_exe") or _resolve_hdc_exe(deveco_path)
+    if not hdc:
+        return None
+    tgt = cfg.get("hmos_target") or _resolve_hmos_target(hdc)
+    if not tgt:
+        return None
+    bundle = cfg.get("hmos_bundle") or _resolve_hmos_bundle({}, harmony_dir)
+    if not bundle:
+        return None
+    ability = cfg.get("hmos_ability") or _resolve_hmos_ability({}, harmony_dir)
+    cfg.update(hdc_exe=hdc, hmos_target=tgt, hmos_bundle=bundle, hmos_ability=ability)
+    cfg.setdefault("adb_exe", None)
+    cfg.setdefault("android_serial", None)
+    env = _device_env(cfg)
+
+    ui_dir = Path(iter_dir) / "ui"
+    try:
+        ui_dir.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return None
+
+    with _UI_CAPTURE_LOCK:
+        # Same lock the plugins use, so this never drives the emulator at the same time
+        # as a concurrent discriminator device check.
+        with DEVICE_LOCK:
+            if not _build_and_install_hmos(Path(harmony_dir), cfg,
+                                           str(deveco_path) if deveco_path else None):
+                return None
+            try:
+                _launch_and_dismiss(cfg, env, launch_android=False, reset_hmos_data=True)
+            except Exception:
+                pass
+            time.sleep(3)
+        shot_png = ui_dir / "after.png"
+        remote = "/data/local/tmp/_iter_shot.png"
+        try:
+            _run([hdc, "-t", tgt, "shell", "uitest", "screenCap", "-p", remote], timeout=20)
+            _run([hdc, "-t", tgt, "file", "recv", remote, str(shot_png).replace("/", "\\")],
+                 timeout=20)
+        except Exception:
+            return None
+        if not (shot_png.is_file() and shot_png.stat().st_size > 1000):
+            return None
+
+    after = ui_dir / "after.jpg"
+    before = ui_dir / "before.jpg"
+    try:  # convert to jpg so the board's documented <iter>/ui/*.jpg contract holds
+        from PIL import Image
+
+        Image.open(shot_png).convert("RGB").save(after, "JPEG", quality=85)
+        pre = Path(iter_dir) / "ui_align" / "screenshots" / "MainActivity_harmony.png"
+        if not pre.is_file():
+            shots = sorted((Path(iter_dir) / "ui_align" / "screenshots").glob("*_harmony.png"))
+            pre = shots[0] if shots else None
+        prev_after = Path(iter_dir).parent / str(int(Path(iter_dir).name) - 1) / "ui" / "after.jpg"
+        if pre is not None and Path(pre).is_file():
+            Image.open(pre).convert("RGB").save(before, "JPEG", quality=85)
+        elif prev_after.is_file():
+            before.write_bytes(prev_after.read_bytes())
+    except Exception:
+        # No PIL: leave the PNG (the board can still serve it via the ui_align fallback).
+        pass
+    return after if after.is_file() else shot_png
+
+
 def _build_session(
     harmony_dir: Path, deveco_path: str | None, device_cfg: dict | None, *, rebuild: bool
 ) -> DeviceSession:
@@ -612,6 +703,31 @@ def _resolve_deveco_sdk(deveco_path: str | None) -> str | None:
     return None
 
 
+def _is_openharmony_project(harmony_dir: Path) -> bool:
+    """True when build-profile.json5 targets OpenHarmony (integer SDK numbers)."""
+    for name in ("build-profile.json5", "build-profile.json"):
+        p = harmony_dir / name
+        if not p.is_file():
+            continue
+        try:
+            text = p.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return False
+        return bool(re.search(r'"runtimeOS"\s*:\s*"OpenHarmony"', text)) or bool(
+            re.search(r'"compileSdkVersion"\s*:\s*\d+', text)
+        )
+    return False
+
+
+def _find_oniro_app() -> str | None:
+    """oniro-app wires a CLI-managed OpenHarmony SDK the way hvigor accepts it."""
+    exe = shutil.which("oniro-app")
+    if exe:
+        return exe
+    cand = Path(os.environ.get("APPDATA", "")) / "npm" / "oniro-app.cmd"
+    return str(cand) if cand.exists() else None
+
+
 def _build_and_install_hmos(harmony_dir: Path, device_cfg: dict, deveco_path: str | None) -> bool:
     """Rebuild the HarmonyOS project (hvigorw assembleHap) + hdc install, so the
     emulator runs the CURRENT source before screenshots are taken.
@@ -623,16 +739,22 @@ def _build_and_install_hmos(harmony_dir: Path, device_cfg: dict, deveco_path: st
     Slow (a HarmonyOS build is minutes); runs once per ui_align iteration.
     """
     hdc, tgt = device_cfg.get("hdc_exe"), device_cfg.get("hmos_target")
+    # OpenHarmony targets (e.g. the Oniro QEMU guest) are built through oniro-app:
+    # DevEco's hvigorw refuses a CLI-managed SDK tree ("The SDK management mode has
+    # changed", 00308018), and oniro-app also produces the *signed* HAP. This mirrors
+    # check_compile.py's selection so the compile gate and the device build agree.
+    oniro = _find_oniro_app() if _is_openharmony_project(harmony_dir) else None
     hvigorw = _resolve_hvigorw(harmony_dir, deveco_path)
-    if hvigorw is None or not hdc:
-        sys.stderr.write("[ui_align] build skipped: hvigorw not found\n")
+    if (oniro is None and hvigorw is None) or not hdc:
+        sys.stderr.write("[ui_align] build skipped: neither oniro-app nor hvigorw found\n")
         return False
-    sdk_home = _resolve_deveco_sdk(deveco_path)
-    if not sdk_home:
+    sdk_home = None if oniro else _resolve_deveco_sdk(deveco_path)
+    if not oniro and not sdk_home:
         sys.stderr.write("[ui_align] build skipped: DEVECO_SDK_HOME unresolved\n")
         return False
     env = _device_env(device_cfg)
-    env["DEVECO_SDK_HOME"] = sdk_home
+    if sdk_home:
+        env["DEVECO_SDK_HOME"] = sdk_home
     # PackageHap/SignHap spawn `java` as a child process — provide JAVA_HOME +
     # its bin on PATH (DevEco's bundled JDK: <root>/jbr, or jbr/Contents/Home on
     # macOS), else the build dies with `spawn java ENOENT` / 00308018. hvigorw on
@@ -652,8 +774,11 @@ def _build_and_install_hmos(harmony_dir: Path, device_cfg: dict, deveco_path: st
         # behind it instead of racing on build/ and .hvigor/ (see _build_lock).
         with HVIGOR_BUILD_LOCK:
             build_start = time.time()
-            b = subprocess.run(_hvigorw_cmd(hvigorw),
+            cmd = ([oniro, "build", ".", "--mode", "debug"] if oniro
+                   else _hvigorw_cmd(hvigorw))  # type: ignore[arg-type]
+            b = subprocess.run(cmd,
                                cwd=str(harmony_dir), capture_output=True, text=True,
+                               stdin=subprocess.DEVNULL,
                                encoding="utf-8", errors="replace", env=env, timeout=1200)
     except Exception as exc:
         sys.stderr.write(f"[ui_align] hvigorw build error: {exc}\n")
@@ -678,6 +803,15 @@ def _build_and_install_hmos(harmony_dir: Path, device_cfg: dict, deveco_path: st
     hap = max(haps, key=lambda p: p.stat().st_mtime)
 
     def _install() -> tuple[bool, str]:
+        # Force-stop first: installing over a still-running bundle is what produced the
+        # intermittent `9568393 verify code signature failed` (2 rounds out of 8, always
+        # right after a smoke-tap round left the app alive; the same HAP installs fine by
+        # hand once it is not running). Cheap and idempotent.
+        bundle = device_cfg.get("hmos_bundle")
+        if bundle:
+            subprocess.run([hdc, "-t", tgt, "shell", "aa", "force-stop", bundle],
+                           capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", env=env, timeout=30)
         r = subprocess.run([hdc, "-t", tgt, "install", hap.name],
                            cwd=str(hap.parent), capture_output=True, text=True,
                            encoding="utf-8", errors="replace", env=env, timeout=120)
@@ -687,10 +821,16 @@ def _build_and_install_hmos(harmony_dir: Path, device_cfg: dict, deveco_path: st
     try:
         ok, out = _install()
         # 版本降级冲突（设备上残留更高/冲突版本）→ 卸载后重装，避免循环里卡死。
+        # 9568393 "verify code signature failed" / 9568332 "install sign info inconsistent"
+        # 同样靠卸载恢复：设备上那份可能是上一轮用另一套签名材料装的，重装一次就过
+        # （实测：同一 HAP 插件装失败、手装成功）。不先卸载的话整个设备维度会一直 skip，
+        # ui_align 于是整轮没有对比图 —— 看板上表现为"visual diff 不再更新"。
         if not ok and ("downgrade" in out.lower() or "version" in out.lower()
-                       or "9568263" in out):
-            sys.stderr.write("[ui_align] install blocked (version downgrade) — "
-                             "uninstalling then reinstalling\n")
+                       or "9568263" in out or "9568393" in out or "9568332" in out):
+            sys.stderr.write("[ui_align] install blocked (%s) — "
+                             "uninstalling then reinstalling\n"
+                             % next((c for c in ("9568393", "9568332", "9568263")
+                                     if c in out), "version conflict"))
             subprocess.run([hdc, "-t", tgt, "uninstall", device_cfg.get("hmos_bundle")],
                            capture_output=True, text=True, encoding="utf-8",
                            errors="replace", env=env, timeout=60)
@@ -706,16 +846,18 @@ def _build_and_install_hmos(harmony_dir: Path, device_cfg: dict, deveco_path: st
         return False
 
 
-def _launch_and_dismiss(device_cfg: dict, env: dict, launch_android: bool = True) -> None:
-    """Cold-launch the apps to their main screen + dismiss the Android compat dialog.
+def _launch_and_dismiss(device_cfg: dict, env: dict, launch_android: bool = True,
+                        reset_hmos_data: bool = False) -> None:
+    """Cold-launch the apps to their main screen + dismiss dialogs.
 
-    Android: launch → BACK (dismiss the system 16KB compat dialog) → relaunch
-    (warm, so we land back on the app's main screen whether or not BACK exited it,
-    and the warm relaunch does not re-show the dialog).
+    launch_android=False skips the Android side entirely (its screenshots are cached —
+    Android never changes), so only HarmonyOS needs launching.
 
-    launch_android=False skips the Android side entirely — used on later iterations
-    where the Android screenshots are already cached (Android never changes), so only
-    HarmonyOS (rebuilt each round) needs launching.
+    reset_hmos_data=True clears the HarmonyOS app's data before launching. Needed for a
+    meaningful side-by-side: a migrated app often persists its last selected tab (measured
+    on the Markor port: cold start with data landed on "More" while Android always opens
+    "Files", giving a 99.8%-different comparison of two unrelated pages). `bm clean -d`
+    resets it to the entry page, which is the state the Android side is captured in.
     """
     adb, ser = device_cfg["adb_exe"], device_cfg["android_serial"]
     hdc, tgt = device_cfg["hdc_exe"], device_cfg["hmos_target"]
@@ -732,6 +874,11 @@ def _launch_and_dismiss(device_cfg: dict, env: dict, launch_android: bool = True
               "-c", "android.intent.category.LAUNCHER", "1"], timeout=15)
     # HMOS: force-stop first so aa start lands on the cold main page (not a resumed sub-page).
     _run([hdc, "-t", tgt, "shell", "aa", "force-stop", bundle], timeout=10)
+    if reset_hmos_data:
+        # force-stop is not enough when the app persists its selected tab: measured on the
+        # Markor port, a cold start still opened "More" while Android opens "Files", so the
+        # pair compared two unrelated screens (99.8% different pixels, useless work items).
+        _run([hdc, "-t", tgt, "shell", "bm", "clean", "-n", bundle, "-d"], timeout=20)
     _run([hdc, "-t", tgt, "shell", "aa", "start", "-b", bundle, "-a", ability], timeout=15)
     time.sleep(3)
     # Dismiss first-launch permission / onboarding dialogs (e.g. after a fresh

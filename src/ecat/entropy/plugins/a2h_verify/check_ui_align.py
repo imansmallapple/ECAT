@@ -30,6 +30,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import logging
 import os
 import re
 import shutil
@@ -54,6 +55,8 @@ from ecat.gradient.schema import WorkItem
 
 # 每轮检测的页面子集上限（一个 visual-judge 上下文装得下的量）。
 _SUBSET_CAP = 8
+
+log = logging.getLogger(__name__)
 
 # ECAT 内部缓存目录（cursor / page_queue / dispatch / fact-tree 旁路文件）。相对 ECAT
 # 进程 cwd（cli.py os.chdir 到 workspace 根）。属于 ECAT 基础设施，非 fix 产物。
@@ -398,6 +401,11 @@ def _resolve_android_pkg(tree: dict, android_dir: Path | None) -> str | None:
             m = re.search(r'package="([^"]+)"', mf.read_text(encoding="utf-8", errors="ignore"))
             if m:
                 return m.group(1)
+        # AGP 8 projects (Markor) keep no `package=` in the manifest at all — the id
+        # lives in build.gradle. Without this fallback android_pkg stays None, the
+        # Android app is never launched, and ui_align compares the launcher against
+        # the HarmonyOS app.
+        return _resolve_android_package(android_dir)
     return None
 
 
@@ -489,7 +497,11 @@ def _resolve_android_package(android_dir: Path) -> str | None:
         except Exception:
             continue
         for key in ("applicationId", "namespace"):
-            m = re.search(rf'{key}\s*=\s*"([a-zA-Z0-9_.]+)"', txt)
+            # Groovy accepts both `applicationId "x"` / `namespace 'x'` and the
+            # Kotlin-DSL `applicationId = "x"`; the `=`-only pattern missed Markor
+            # (applicationId "net.gsantner.markor") and produced an empty package,
+            # which in turn skipped the Android launch and screenshotted the launcher.
+            m = re.search(rf'{key}\s*(?:=\s*)?["\']([a-zA-Z0-9_.]+)["\']', txt)
             if m:
                 return m.group(1)
             m = re.search(rf'{key}\s*=\s*libs\.versions\.([a-zA-Z0-9_.]+)\.get\(\)', txt)
@@ -861,6 +873,11 @@ def _screencap_android(device_cfg: dict, out_png: Path, env: dict) -> bool:
             r = subprocess.run([adb, "-s", ser, "exec-out", "screencap", "-p"],
                                stdout=fh, stderr=subprocess.DEVNULL, env=env, timeout=20)
         ok = r.returncode == 0 and out_png.is_file() and out_png.stat().st_size > 1000
+        if not ok:
+            # The file was opened for writing before adb ran, so a failure leaves a
+            # 0-byte stub behind that later looks like "captured, but blank".
+            with contextlib.suppress(OSError):
+                out_png.unlink()
         if ok:
             _dump_android(device_cfg, out_png.with_suffix(".json"), env)
         return ok
@@ -913,6 +930,65 @@ def _screencap_hmos(device_cfg: dict, out_png: Path, env: dict) -> bool:
         return ok
     except Exception:
         return False
+
+
+def _dump_labels(path: Path) -> set[str]:
+    """Visible text labels from a control-tree dump (Android XML or HMOS JSON)."""
+    try:
+        text = path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return set()
+    labels: set[str] = set()
+    if text.lstrip().startswith("<"):          # uiautomator: text="..."
+        for m in re.finditer(r'text="([^"]+)"', text):
+            labels.add(m.group(1))
+    else:                                       # hypium dumpLayout: "text": "..."
+        for m in re.finditer(r'"text"\s*:\s*"([^"]*)"', text):
+            if m.group(1):
+                labels.add(m.group(1))
+        for m in re.finditer(r'"hint"\s*:\s*"([^"]*)"', text):
+            if m.group(1):
+                labels.add(m.group(1))
+    out = set()
+    for raw in labels:
+        token = re.sub(r"[^0-9a-zA-Z\u4e00-\u9fff]+", " ", raw).strip().lower()
+        if len(token) >= 2:
+            out.add(token)
+    return out
+
+
+def _first_label(path: Path) -> str | None:
+    """First non-empty visible label in a dump — the screen header/toolbar text.
+
+    Document order puts the toolbar before the content in both formats, which is what
+    makes this a cheap page-identity check.
+    """
+    try:
+        text = path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return None
+    pattern = r'text="([^"]+)"' if text.lstrip().startswith("<") else r'"text"\s*:\s*"([^"]+)"'
+    for m in re.finditer(pattern, text):
+        label = m.group(1).strip()
+        if len(label) >= 2:
+            return label
+    return None
+
+
+def _pair_overlap(a_dump: Path, h_dump: Path) -> float | None:
+    """Jaccard overlap of visible labels between the two dumps, or None if unusable.
+
+    A pair that scores near zero is not a fidelity measurement — it is two unrelated
+    screens (measured on the Markor port: the HarmonyOS app restored its last tab
+    "More" while Android always opens "Files", 99.8% different pixels and a judge full
+    of invented gaps). Callers use this to refuse to score such a pair.
+    """
+    a, h = _dump_labels(a_dump), _dump_labels(h_dump)
+    if len(a) < 2 or len(h) < 2:
+        return None
+    inter = a & h
+    union = a | h
+    return len(inter) / len(union) if union else None
 
 
 def _compose_compare(android_png: Path, hmos_png: Path, out_jpeg: Path) -> bool:
@@ -995,6 +1071,15 @@ def _capture_current(device_cfg: dict, env: dict, shots_dir: Path, entry: dict,
     a_png = shots_dir / f"{page}_android.png"
     h_png = shots_dir / f"{page}_harmony.png"
     # Android: reuse cached shot if present, else capture once into the cache.
+    a_dump_cached = android_cache_dir / f"{page}_android.json"
+    if a_cached.is_file() and a_dump_cached.is_file()             and _android_text_nodes(a_dump_cached) < _MIN_PAGE_TEXTS:
+        # Poisoned pair: the PNG is a splash/blank frame even though the dump exists.
+        # Drop both so the live branch below re-captures them together.
+        log.warning("ui_align: cached android shot for %s is a launch screen (schema %s) - recapturing",
+                    page, _CACHE_SCHEMA)
+        with contextlib.suppress(OSError):
+            a_cached.unlink()
+            a_dump_cached.unlink()
     if a_cached.is_file() and a_cached.stat().st_size > 1000:
         try:
             shutil.copyfile(a_cached, a_png)
@@ -1002,6 +1087,7 @@ def _capture_current(device_cfg: dict, env: dict, shots_dir: Path, entry: dict,
             a_png = a_cached
     else:
         android_cache_dir.mkdir(parents=True, exist_ok=True)
+        _wait_android_page(device_cfg, env, page)
         if not _screencap_android(device_cfg, a_cached, env):
             return False
         try:
@@ -1029,6 +1115,21 @@ def _capture_current(device_cfg: dict, env: dict, shots_dir: Path, entry: dict,
             pass
     h_dump = shots_dir / f"{page}_harmony.json"
     _dump_hmos_ui_to(device_cfg, h_dump, env)  # optional: pixel-only scoring without it
+    # Record each side's header label — NOT a verdict. Measured on the Markor port: Android
+    # titles its Files screen "Markor" while the port titles the same screen "Files", so a
+    # header/overlap test misfires on a correct pair (and passes on "Files" vs "More",
+    # overlap 0.29, which are different pages). Same-page capture is guaranteed on the input
+    # side instead: both ends are cold-started from a cleared state to their entry page.
+    overlap = _pair_overlap(a_dump, h_dump)
+    a_head, h_head = _first_label(a_dump), _first_label(h_dump)
+    entry["pair_heads"] = {"android": a_head, "harmony": h_head,
+                           "label_overlap": round(overlap, 3) if overlap is not None else None}
+    if overlap is not None and overlap == 0.0 and (a_head or h_head):
+        log.warning(
+            "ui_align: %s — the two screens share no visible label at all "
+            "(android %r vs harmony %r); check the capture state alignment",
+            page, a_head, h_head,
+        )
     # Menu compare: only when Android has an overflow-menu shot for this page (apps
     # without an overflow menu just skip — no HMOS menu tap, no menu compare). Tap the
     # HMOS overflow, screenshot, and pair it with the Android menu shot so the judge
@@ -1240,6 +1341,149 @@ def _shots_near_dup(a: list[int] | None, b: list[int] | None, max_mad: float = 8
     return (total / len(a)) < max_mad
 
 
+# Bumped whenever the capture recipe changes. The run-level android_screenshots cache
+# is reused for every later iteration, so a shot taken with a bad recipe poisons the
+# whole run: schema 1 shots were captured 1.5 s after `am start` and several came back
+# as the launch splash (Markor's logo on black) while the dump beside them showed the
+# real page. A mismatch wipes the cache and re-primes it.
+_CACHE_SCHEMA = "2"
+_MIN_PAGE_TEXTS = 4        # a splash screen has 0-2 text nodes; a real page has more
+_SPLASH_SETTLE_S = 12.0    # how long one page may take to stop showing the splash
+
+
+_DIALOG_BUTTONS = ("ok", "got it", "allow", "continue", "agree", "more info")
+
+
+def _android_dialog_button(dump_path: Path) -> tuple[int, int] | None:
+    """Centre of a dialog button in the dump, or None.
+
+    A modal dialog is not the page: Markor's storage-permission rationale shows
+    "MORE INFO / OK" over a dimmed file list, and capturing it as the Android
+    reference produces a diff against a dialog nobody can reproduce. The readiness
+    wait taps it away instead of counting it as the page.
+
+    Parsed with ElementTree rather than a regex: the earlier `<node[^>]*>`-style
+    pattern was escaping-sensitive and silently matched nothing.
+    """
+    try:
+        raw = dump_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    import xml.etree.ElementTree as ET
+    try:
+        root = ET.fromstring(raw)
+    except ET.ParseError:
+        return None
+    # Prefer the button that dismisses the dialog: tapping "MORE INFO" opens yet
+    # another dialog, so it is ranked last.
+    rank = {"ok": 0, "got it": 1, "allow": 2, "continue": 3, "agree": 4, "more info": 9}
+    best: tuple[int, tuple[int, int]] | None = None
+    for node in root.iter("node"):
+        if "Button" not in (node.get("class") or ""):
+            continue
+        label = (node.get("text") or "").strip().lower()
+        if label not in rank:
+            continue
+        nums = [int(v) for v in re.findall(r"\d+", node.get("bounds") or "")]
+        if len(nums) != 4:
+            continue
+        x1, y1, x2, y2 = nums
+        cand = (rank[label], ((x1 + x2) // 2, (y1 + y2) // 2))
+        if best is None or cand[0] < best[0]:
+            best = cand
+    return best[1] if best else None
+
+
+def _android_text_nodes(dump_path: Path) -> int:
+    """Count nodes with visible text/description in a uiautomator dump (0 on failure)."""
+    try:
+        raw = dump_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return 0
+    return len([m for m in re.finditer(r'(?:text|content-desc)="([^"]*)"', raw) if m.group(1).strip()])
+
+
+def _wait_android_page(device_cfg: dict[str, Any], env: dict[str, Any], page: str,
+                       min_texts: int = _MIN_PAGE_TEXTS,
+                       timeout_s: float = _SPLASH_SETTLE_S) -> bool:
+    """Block until the foreground screen is a real page instead of the launch splash.
+
+    `am start` returns as soon as the activity is scheduled; on a cold start the app
+    then sits on its splash for 1-3 s. A fixed sleep either shot the splash (too short)
+    or wasted time on every page (too long), so this polls the control tree instead:
+    a page counts as ready when it exposes at least `min_texts` labels twice in a row
+    (the second read proves the first was not a half-inflated layout).
+    """
+    import tempfile as _tf
+
+    tmpdir = Path(_tf.mkdtemp(prefix="ecat_ready_"))
+    last, streak = -1, 0
+    try:
+        deadline = time.time() + timeout_s
+        while time.time() < deadline:
+            probe = tmpdir / "probe.xml"
+            if _dump_android_ui(device_cfg, probe, env):
+                raw = probe.read_text(encoding="utf-8", errors="replace")
+                if "isn't responding" in raw or "is not responding" in raw:
+                    # systemui ANR: its three labels are not a page, and it would be
+                    # captured as the reference if we let the timeout capture it.
+                    adb, ser = device_cfg.get("adb_exe") or "adb", device_cfg.get("android_serial")
+                    with contextlib.suppress(Exception):
+                        subprocess.run([adb] + (["-s", ser] if ser else [])
+                                       + ["shell", "input", "keyevent", "4"],
+                                       capture_output=True, timeout=10, env=_merged_env(env))
+                    log.warning("ui_align: %s dismissed a system ANR dialog", page)
+                    time.sleep(1.0)
+                    continue
+                btn = _android_dialog_button(probe)
+                if btn is not None:
+                    adb, ser = device_cfg.get("adb_exe") or "adb", device_cfg.get("android_serial")
+                    with contextlib.suppress(Exception):
+                        subprocess.run([adb] + (["-s", ser] if ser else [])
+                                       + ["shell", "input", "tap", str(btn[0]), str(btn[1])],
+                                       capture_output=True, timeout=10, env=_merged_env(env))
+                    log.warning("ui_align: %s dismissed a dialog (tapped %d,%d)", page, *btn)
+                    time.sleep(0.8)
+                    continue
+                n = _android_text_nodes(probe)
+                if n >= min_texts and n == last:
+                    streak += 1
+                    if streak >= 1:
+                        return True
+                else:
+                    streak = 0
+                last = n
+            time.sleep(0.4)
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+    log.warning("ui_align: %s still looks like a launch screen after %.0fs - capturing anyway",
+                page, timeout_s)
+    return False
+
+
+def _android_cache_schema_ok(cache_dir: Path) -> bool:
+    try:
+        return (cache_dir / ".schema").read_text(encoding="utf-8").strip() == _CACHE_SCHEMA
+    except OSError:
+        return False
+
+
+def _reset_android_cache(cache_dir: Path) -> int:
+    """Drop shots (and their dumps) taken with an older recipe; returns how many PNGs went."""
+    dropped = 0
+    for f in list(cache_dir.glob("*_android.png")) + list(cache_dir.glob("*_android.json")):
+        with contextlib.suppress(OSError):
+            f.unlink()
+            if f.suffix == ".png":
+                dropped += 1
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    (cache_dir / ".schema").write_text(_CACHE_SCHEMA, encoding="utf-8")
+    if dropped:
+        log.info("ui_align: android cache schema %s - dropped %d stale shot(s) and re-priming",
+                 _CACHE_SCHEMA, dropped)
+    return dropped
+
+
 def _prime_android_cache(tree: dict[str, Any], device_cfg: dict[str, Any], env: dict[str, Any],
                          android_cache_dir: Path) -> int:
     """First-round full sweep: am-start every reachable Android activity → screenshot →
@@ -1283,7 +1527,10 @@ def _prime_android_cache(tree: dict[str, Any], device_cfg: dict[str, Any], env: 
             if ("error" in low or "exception" in low or "does not exist" in low
                     or "not exported" in low or "permission deni" in low):
                 continue
-            time.sleep(1.5)
+            # Wait for the real page, not the splash: `am start` returns before the
+            # activity has inflated, and a fixed 1.5 s sleep caught Markor's launch
+            # logo as MainActivity for the whole run.
+            _wait_android_page(device_cfg, env, str(page.get("id") or "page"))
             # Only capture if OUR app is actually foreground: a wrong/stale package
             # or a crash-on-launch leaves the launcher (desktop) on screen, which
             # must not be saved as a reference target. Skip only when we're SURE the
@@ -1336,6 +1583,10 @@ def _capture_subset_sbs(subset: list[dict[str, Any]], device_cfg: dict[str, Any]
     # shared_dir. Skipped on later iterations (Android never changes) — the cache
     # already holds the shots; re-sweeping would re-launch the app + am-start every
     # page for nothing. Serves as single-sided reference shots for visual-fixer too.
+    # A cache written by an older capture recipe is not trustworthy (schema 1 shots
+    # could be the launch splash), so it is dropped before anything reuses it.
+    if not _android_cache_schema_ok(android_cache_dir):
+        _reset_android_cache(android_cache_dir)
     already_primed = any(
         p.name.endswith("_android.png") and not p.name.endswith("_menu_android.png")
         for p in android_cache_dir.glob("*_android.png")
@@ -1348,7 +1599,8 @@ def _capture_subset_sbs(subset: list[dict[str, Any]], device_cfg: dict[str, Any]
             pass
 
     with contextlib.suppress(Exception):
-        _launch_and_dismiss(device_cfg, env, launch_android=not already_primed)
+        _launch_and_dismiss(device_cfg, env, launch_android=not already_primed,
+                            reset_hmos_data=True)
     captured = 0
     # 1) Home/main screen — always reachable after launch (no walk_to).
     home = _pick_home_entry(subset)

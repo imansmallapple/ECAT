@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import os
 import shutil
 import subprocess
 import sys
@@ -68,6 +69,21 @@ def _taskkill_tree(pid: int) -> None:
             stderr=subprocess.DEVNULL,
             timeout=15,
         )
+
+
+def _stall_seconds() -> int:
+    """Silence window (seconds) before a running agent is declared stalled; 0 disables.
+
+    Default 900 s: long enough for a slow single judge step (measured 322 s for one
+    agentic judge call), short enough that a dead upstream socket costs minutes instead
+    of the full generator timeout (3600 s). Both streams count as activity, so a
+    chatty-but-slow run is never cut off.
+    """
+    raw = os.environ.get("ECAT_STALL_S", "900")
+    try:
+        return max(0, int(float(raw)))
+    except (TypeError, ValueError):
+        return 900
 
 
 def _kill_process_tree(pid: int) -> None:
@@ -388,6 +404,11 @@ class AgentRunner(ABC):
         stdout_parts: list[str] = []
         stderr_parts: list[str] = []
         timed_out = {"v": False}
+        # Liveness clock for the stall detector: bumped by every stdout/stderr line.
+        # A hung upstream request emits nothing at all (measured: a generator sat 53 min
+        # on one "llm runtime selected" with 24s CPU while the same model answered a
+        # fresh call in 10s), so silence — not elapsed time — is the real signal.
+        last_out = {"t": time.monotonic()}
 
         def _feed_stdin() -> None:
             if stdin_input is None or proc.stdin is None:
@@ -414,6 +435,7 @@ class AgentRunner(ABC):
                 # buffer — matters if stderr is interleaved with progress.
                 for line in iter(proc.stderr.readline, ""):
                     stderr_parts.append(line)
+                    last_out["t"] = time.monotonic()
                     if fh is not None:
                         fh.write(f"[{time.monotonic() - t0:8.2f}s] {line}")
                         fh.flush()
@@ -452,6 +474,7 @@ class AgentRunner(ABC):
                         # 时间只加在落盘的那份；stdout_parts 保持原样，verdict 解析
                         # （_extract_final_text 等）看到的事件与 CLI 输出逐字一致。
                         stdout_parts.append(line)
+                        last_out["t"] = time.monotonic()
                         if fh is not None:
                             fh.write(_stamp(line, t0))
                             fh.flush()
@@ -464,8 +487,24 @@ class AgentRunner(ABC):
 
         def _watchdog() -> None:
             deadline = time.monotonic() + timeout_s
+            stall_s = _stall_seconds()
             while time.monotonic() < deadline:
                 if proc.poll() is not None:
+                    return
+                if stall_s and (time.monotonic() - last_out["t"]) > stall_s:
+                    # No event on either stream for stall_s: the child is blocked on a
+                    # single request (dead upstream socket, provider that never answers,
+                    # a tool awaiting input). Waiting out the full timeout_s costs an hour
+                    # and produces nothing, so fail this round fast and let the loop move.
+                    log.warning(
+                        "%s produced no output for %ds — treating as stalled, killing "
+                        "process tree (pid=%d, timeout was %ds)",
+                        role, stall_s, proc.pid, timeout_s,
+                    )
+                    _kill_process_tree(proc.pid)
+                    if proc.stdout is not None:
+                        with contextlib.suppress(Exception):
+                            proc.stdout.close()
                     return
                 time.sleep(0.5)
             if proc.poll() is None:

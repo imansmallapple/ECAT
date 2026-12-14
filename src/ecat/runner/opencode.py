@@ -251,6 +251,54 @@ def _link_skills(src_skills: Path, dst_skills: Path) -> int:
     return sum(1 for _ in dst_skills.glob("*/SKILL.md"))
 
 
+def _global_auth_json() -> Path | None:
+    """Locate opencode's global ``auth.json`` (provider credentials).
+
+    opencode resolves its data dir from ``XDG_DATA_HOME`` (``~/.local/share``
+    when unset) and appends ``opencode/``. Windows installs seen here use the
+    same XDG layout rather than ``%LOCALAPPDATA%``, but check both.
+    """
+    candidates = []
+    xdg = os.environ.get("XDG_DATA_HOME")
+    if xdg:
+        candidates.append(Path(xdg) / "opencode" / "auth.json")
+    candidates.append(Path.home() / ".local" / "share" / "opencode" / "auth.json")
+    localappdata = os.environ.get("LOCALAPPDATA")
+    if localappdata:
+        candidates.append(Path(localappdata) / "opencode" / "auth.json")
+    for path in candidates:
+        if path.is_file():
+            return path
+    return None
+
+
+def _isolate_data_dir(env: dict[str, str], tmp_dir: Path) -> Path:
+    """Point ``XDG_DATA_HOME`` at *tmp_dir* so the run gets a fresh SQLite DB.
+
+    opencode keeps **all** state (sessions, messages, parts, events) in one
+    global ``opencode.db``. On this workstation that file grew to 9.7 GB, of
+    which 8 GB was the ``event`` table; every opencode run against it ballooned
+    to ~15 GB RSS and died with 0xC0000409 (STATUS_STACK_BUFFER_OVERRUN) after
+    ~7 min without emitting a single stream event — the discriminator crash and
+    the generator hang in runs_20261203_1053 both have this signature. With a
+    per-invocation data dir the same prompt peaks around 0.6 GB.
+
+    ``auth.json`` lives in the global data dir, so it must be copied over —
+    without credentials every call fails with "Unexpected server error".
+
+    Returns the data dir used (its ``opencode/`` subdir is the real root).
+    """
+    data_home = tmp_dir / "data"
+    auth_dir = data_home / "opencode"
+    auth_dir.mkdir(parents=True, exist_ok=True)
+    src = _global_auth_json()
+    if src is not None:
+        with contextlib.suppress(OSError):
+            shutil.copy2(src, auth_dir / "auth.json")
+    env["XDG_DATA_HOME"] = str(data_home)
+    return data_home
+
+
 class OpencodeRunner(AgentRunner):
     """Runs the `opencode` CLI as an isolated subprocess.
 
@@ -518,6 +566,10 @@ class OpencodeRunner(AgentRunner):
             # OPENCODE_CONFIG_DIR so each invocation has its own SQLite database.
             invocation_env: dict[str, str] = dict(env) if env is not None else dict(os.environ)
             invocation_env["OPENCODE_CONFIG_DIR"] = str(tmp_dir)
+            # 同样按调用隔离 opencode 的 SQLite 库：全局 opencode.db 已涨到 9.7 GB，
+            # 任何一次 run 撞上它都会膨胀到 ~15 GB RSS 并 0xC0000409 崩溃（见
+            # _isolate_data_dir 的说明）。resume 模式下 tmp_dir 稳定，续会话不受影响。
+            _isolate_data_dir(invocation_env, tmp_dir)
             # When a base_url override is set, opencode's provider SDK reads its
             # API key from the canonical env var of that provider (OPENAI_API_KEY
             # for `openai`, ANTHROPIC_API_KEY for `anthropic`, ...). ECAT stores
